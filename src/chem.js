@@ -146,7 +146,7 @@ const sourceSnippets = {
   functional: `function ldaExchange(system, P) {
   const constant = (3 / Math.PI) ** (1 / 3);
   for (const point of grid) {
-    const phi = basisValues(system, point.r);
+    const phi = point.phi;
     const rho = densityAt(P, phi);
     const energyDensity = -0.75 * constant * rho ** (4 / 3);
     const vx = -constant * rho ** (1 / 3);
@@ -325,12 +325,10 @@ function symmetricEig2(A) {
   const d = A[1][1];
   const delta = Math.sqrt(((a - d) / 2) ** 2 + b * b);
   const values = [(a + d) / 2 - delta, (a + d) / 2 + delta];
-  const vectors = values.map((lambda) => {
-    let v = Math.abs(b) > 1e-12 ? [b, lambda - a] : (a <= d ? [1, 0] : [0, 1]);
-    const n = Math.hypot(v[0], v[1]);
-    return [v[0] / n, v[1] / n];
-  });
-  return { values, vectors: [[vectors[0][0], vectors[1][0]], [vectors[0][1], vectors[1][1]]] };
+  const angle = 0.5 * Math.atan2(2 * b, a - d);
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return { values, vectors: [[-s, c], [c, s]] };
 }
 
 function solveGeneralized2x2(F, S) {
@@ -438,33 +436,21 @@ function buildUhfTerms(system, Pa, Pb) {
   return { Fa, Fb };
 }
 
-const angularDirections = [
-  [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
-  [0.57735, 0.57735, 0.57735], [-0.57735, 0.57735, 0.57735],
-  [0.57735, -0.57735, 0.57735], [0.57735, 0.57735, -0.57735],
-  [-0.57735, -0.57735, 0.57735], [-0.57735, 0.57735, -0.57735],
-  [0.57735, -0.57735, -0.57735], [-0.57735, -0.57735, -0.57735]
-];
-
+// All basis functions are s orbitals on the x axis. Integrate the azimuth exactly.
 function makeGrid(system) {
+  if (system.grid) return system.grid;
   const grid = [];
-  const dr = 0.22;
-  for (const nucleus of system.nuclei) {
-    for (let shell = 1; shell <= 32; shell++) {
-      const radius = shell * dr;
-      const weight = 4 * Math.PI * radius * radius * dr / angularDirections.length / system.nuclei.length;
-      for (const dir of angularDirections) {
-        grid.push({
-          r: [
-            nucleus.center[0] + radius * dir[0],
-            nucleus.center[1] + radius * dir[1],
-            nucleus.center[2] + radius * dir[2]
-          ],
-          w: weight
-        });
-      }
+  const step = 0.16;
+  const halfCount = Math.ceil((system.bondBohr / 2 + 9) / step);
+  for (let i = -halfCount; i < halfCount; i++) {
+    const x = (i + 0.5) * step;
+    for (let j = 0; j < 58; j++) {
+      const radius = (j + 0.5) * step;
+      const r = [x, radius, 0];
+      grid.push({ r, phi: basisValues(system, r), w: 2 * Math.PI * radius * step ** 2 });
     }
   }
+  system.grid = grid;
   return grid;
 }
 
@@ -494,7 +480,7 @@ function ldaExchange(system, P) {
   const constant = (3 / Math.PI) ** (1 / 3);
   let Exc = 0;
   for (const point of grid) {
-    const phi = basisValues(system, point.r);
+    const phi = point.phi;
     const rho = densityAt(P, phi);
     if (rho < 1e-14) continue;
     const eps = -0.75 * constant * rho ** (4 / 3);
@@ -515,7 +501,10 @@ function buildKohnShamTerms(system, P) {
     }
   }
   const { Fxc, Exc, grid } = ldaExchange(system, P);
-  return { F: add2(add2(system.H, J), Fxc), J, Fxc, Exc, grid };
+  const F = add2(add2(system.H, J), Fxc);
+  // Restrict this H2 branch to inversion symmetry throughout the SCF iteration.
+  F[0][0] = F[1][1] = (F[0][0] + F[1][1]) / 2;
+  return { F, J, Fxc, Exc, grid };
 }
 
 function lsdaExchange(system, Pa, Pb) {
@@ -525,7 +514,7 @@ function lsdaExchange(system, Pa, Pb) {
   const constant = (6 / Math.PI) ** (1 / 3);
   let Exc = 0;
   for (const point of grid) {
-    const phi = basisValues(system, point.r);
+    const phi = point.phi;
     const rhoA = densityAt(Pa, phi);
     const rhoB = densityAt(Pb, phi);
     if (rhoA > 1e-14) {
@@ -605,7 +594,7 @@ function runUhfScf({ bondAngstrom, maxIterations, mixing }) {
     const nextPa = spinDensityFromCoefficients(eigA.coefficients);
     const nextPb = spinDensityFromCoefficients(eigB.coefficients);
     const error = Math.max(rmsDiff(nextPa, Pa), rmsDiff(nextPb, Pb));
-    const Eelec = uhfElectronicEnergy(system, nextPa, nextPb, terms.Fa, terms.Fb);
+    const Eelec = uhfElectronicEnergy(system, Pa, Pb, terms.Fa, terms.Fb);
     history.push({ iter, energy: Eelec + system.nuclearRepulsion, error });
     Pa = mixMatrices(nextPa, Pa, mixing);
     Pb = mixMatrices(nextPb, Pb, mixing);
@@ -667,9 +656,9 @@ function runUdftScf({ bondAngstrom, maxIterations, mixing }) {
     const nextPa = spinDensityFromCoefficients(eigA.coefficients);
     const nextPb = spinDensityFromCoefficients(eigB.coefficients);
     const error = Math.max(rmsDiff(nextPa, Pa), rmsDiff(nextPb, Pb));
-    const nextP = add2(nextPa, nextPb);
-    const Eelec = traceProduct(nextP, system.H)
-      + 0.5 * traceProduct(nextP, terms.J)
+    const currentP = add2(Pa, Pb);
+    const Eelec = traceProduct(currentP, system.H)
+      + 0.5 * traceProduct(currentP, terms.J)
       + terms.Exc;
     history.push({ iter, energy: Eelec + system.nuclearRepulsion, error });
     Pa = mixMatrices(nextPa, Pa, mixing);
@@ -729,7 +718,7 @@ function runScf({ bondAngstrom, method, maxIterations, mixing }) {
     eig = solveGeneralized2x2(terms.F, system.S);
     const nextP = densityFromCoefficients(eig.coefficients);
     const error = rmsDiff(nextP, P);
-    const Eelec = electronicEnergy(system, nextP, terms.F, method, terms.Exc);
+    const Eelec = electronicEnergy(system, P, terms.F, method, terms.Exc);
     history.push({ iter, energy: Eelec + system.nuclearRepulsion, error });
     P = mixMatrices(nextP, P, mixing);
     if (error < 1e-8) {

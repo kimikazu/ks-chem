@@ -61,7 +61,7 @@ const orbitalDocs = {
   concept: `
     <h3>位相と確率を分けて見る</h3>
     <p>青と赤は電子の正負ではなく、波動関数 <math><mi>&psi;</mi></math> の位相です。化学結合で重要なのは、同符号なら強め合い、反対符号なら打ち消し合うという重なり方です。</p>
-    <p>「等値曲面メッシュ」と「位相つき点面」は Kikuchi と Suzuki の polar plot 的な考え方に近く、方向ごとの振幅を形として見せます。「確率密度点群」は <math><msup><mrow><mo>|</mo><mi>&psi;</mi><mo>|</mo></mrow><mn>2</mn></msup></math> が大きい場所を点で示します。</p>
+    <p>等値曲面メッシュは一定の振幅を持つ位置を結びます。位相つき点面は方向ごとの角度関数の大きさを半径で表し、確率密度点群は密度の高い領域を示します。</p>
   `,
   math: `
     <h3>水素原子での意味</h3>
@@ -446,19 +446,39 @@ function makeSurfaceGrid(orbital, threshold) {
     raw.push(row);
   }
 
-  return raw.map((row) => row.map((cell) => {
-    const normalized = maxAbs > 0 ? cell.value / maxAbs : 0;
-    const magnitude = Math.abs(normalized);
-    const radius = 0.18 + 1.82 * magnitude;
-    return {
-      x: cell.x * radius,
-      y: cell.y * radius,
-      z: cell.z * radius,
-      phase: Math.sign(normalized) || 1,
-      weight: magnitude,
-      visible: magnitude >= threshold * 0.08
-    };
-  }));
+  // Between a radial node and an extremum, |psi| is monotone along a ray.
+  const twoS = orbital.label === "2s";
+  const peak = orbital.n * orbital.l;
+  const radial = r => twoS ? (2 - r) * Math.exp(-r / 2) : r ** orbital.l * Math.exp(-r / orbital.n);
+  const level = threshold * maxAbs * Math.abs(radial(peak));
+  const limit = 16 * orbital.n;
+  const bounds = twoS ? [0, 2, 4, limit] : peak ? [0, peak, limit] : [0, limit];
+  const rows = [];
+  let maxRadius = 0;
+  for (let k = 1; k < bounds.length; k++) {
+    for (const row of raw) {
+      rows.push(row.map(({ x, y, z, value }) => {
+        let low = bounds[k - 1], high = bounds[k];
+        const f = r => Math.abs(value * radial(r)) - level;
+        const startsAbove = f(low) >= 0;
+        if (startsAbove === (f(high) >= 0)) return { visible: false };
+        for (let step = 0; step < 24; step++) {
+          const mid = (low + high) / 2;
+          if ((f(mid) >= 0) === startsAbove) low = mid;
+          else high = mid;
+        }
+        const r = (low + high) / 2;
+        maxRadius = Math.max(maxRadius, r);
+        return { x: x*r, y: y*r, z: z*r, phase: Math.sign(value * radial(r)), weight: 1, visible: true };
+      }));
+    }
+    rows.push([]);
+  }
+  const scale = 1.8 / maxRadius;
+  for (const row of rows) for (const p of row) {
+    if (p.visible) { p.x *= scale; p.y *= scale; p.z *= scale; }
+  }
+  return rows;
 }
 
 function drawMeshLine(ctx, a, b, color, alpha, width = 1.15) {
@@ -486,11 +506,11 @@ function drawOrbitalMesh(ctx, orbital, yaw, pitch, threshold) {
       if (!p.visible) continue;
       if (j + 1 < projected[i].length) {
         const q = projected[i][j + 1];
-        if (q.visible && p.phase === q.phase) segments.push([p, q]);
+        if (q?.visible && p.phase === q.phase) segments.push([p, q]);
       }
       if (i + 1 < projected.length) {
         const q = projected[i + 1][j];
-        if (q.visible && p.phase === q.phase) segments.push([p, q]);
+        if (q?.visible && p.phase === q.phase) segments.push([p, q]);
       }
     }
   }
@@ -502,28 +522,6 @@ function drawOrbitalMesh(ctx, orbital, yaw, pitch, threshold) {
     drawMeshLine(ctx, a, b, phaseColor, alpha, a.z > 0 ? 1.35 : 0.9);
   }
 
-  // Emphasize nodal boundaries where neighboring mesh cells change phase.
-  ctx.strokeStyle = "rgba(23, 32, 42, 0.22)";
-  ctx.lineWidth = 1;
-  for (let i = 0; i < projected.length - 1; i++) {
-    for (let j = 0; j < projected[i].length - 1; j++) {
-      const p = projected[i][j];
-      const q = projected[i + 1][j];
-      const r = projected[i][j + 1];
-      if (p.visible && q.visible && p.phase !== q.phase) {
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(q.x, q.y);
-        ctx.stroke();
-      }
-      if (p.visible && r.visible && p.phase !== r.phase) {
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(r.x, r.y);
-        ctx.stroke();
-      }
-    }
-  }
 }
 
 function drawOrbitalCloud(ctx, orbital, yaw, pitch, threshold) {
@@ -582,7 +580,7 @@ function renderOrbital() {
   orbitalEls.subtitle.textContent = mode === "cloud"
     ? "点の濃さは |ψ|² の大きい領域を表し、色は波動関数の位相を表します。"
     : mode === "mesh"
-      ? "Kikuchi 風に方向ごとの振幅を半径へ変換し、等値曲面を位相色のメッシュで描きます。"
+      ? "波動関数の絶対値が最大振幅の指定割合になる面です。色は符号を示し、表示倍率は軌道に合わせて調整します。"
       : "方向ごとの振幅を半径に変換し、正負の位相を点面として色分けしています。";
   orbitalEls.badge.textContent = mode === "cloud" ? "probability cloud" : mode === "mesh" ? "mesh phase surface" : "point phase surface";
   orbitalEls.thresholdValue.value = threshold.toFixed(2);
